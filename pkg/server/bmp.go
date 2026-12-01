@@ -136,34 +136,63 @@ func bmpLocRIBRouteMonitoring(msg *watchEventBestPath, info *table.PeerInfo, log
 	return msgs
 }
 
+const (
+	bmpConnectTimeout     = 10 * time.Second
+	bmpWriteTimeout       = 10 * time.Second
+	bmpTerminationTimeout = time.Second
+)
+
 func (b *bmpClient) tryConnect() *net.TCPConn {
-	interval := 1
+	dialer := net.Dialer{Timeout: bmpConnectTimeout}
+	interval := time.Second
 	for {
 		debuglog.Log(b.s.logger, "Connecting to BMP server",
 			slog.String("Topic", "bmp"),
 			slog.Any("Key", debuglog.Lazy(b.host)))
-		conn, err := net.Dial("tcp", b.host.String())
-		if err != nil {
-			select {
-			case <-b.dead:
-				return nil
-			default:
-			}
-			time.Sleep(time.Duration(interval) * time.Second)
-			if interval < 30 {
-				interval *= 2
-			}
-		} else {
+		conn, err := dialer.DialContext(b.ctx, "tcp", b.host.String())
+		if err == nil {
 			debuglog.Log(b.s.logger, "Connected to BMP server",
 				slog.String("Topic", "bmp"),
 				slog.Any("Key", debuglog.Lazy(b.host)))
 			return conn.(*net.TCPConn)
 		}
+		retry := time.NewTimer(interval)
+		select {
+		case <-b.ctx.Done():
+			retry.Stop()
+			return nil
+		case <-retry.C:
+			interval = min(interval*2, 32*time.Second)
+		}
 	}
 }
 
 func (b *bmpClient) Stop() {
-	close(b.dead)
+	b.cancel()
+}
+
+func (b *bmpClient) writeMessage(ctx context.Context, conn net.Conn, deadline time.Time, msg *bmp.BMPMessage) error {
+	buf, err := msg.Serialize()
+	if err != nil {
+		// No bytes were written. Skip this message without resetting the
+		// collector's view of every other peer.
+		b.s.logger.Warn("failed to serialize bmp message",
+			slog.String("Topic", "bmp"),
+			slog.String("Key", b.host.String()),
+			slog.Any("Error", err))
+		return nil
+	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	// Cancellation can interrupt an in-flight write by changing the deadline.
+	// Check after setting the deadline so a canceled write cannot start with a
+	// fresh timeout that overwrites that interruption.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err = conn.Write(buf)
+	return err
 }
 
 // globalInfo copies the local AS, the router ID and the configured families.
@@ -181,6 +210,7 @@ func (b *bmpClient) globalInfo() (uint32, netip.Addr, []bgp.Family) {
 }
 
 func (b *bmpClient) loop() {
+	defer b.cancel()
 	for {
 		conn := b.tryConnect()
 		if conn == nil {
@@ -189,10 +219,20 @@ func (b *bmpClient) loop() {
 		b.uptime.Store(time.Now().Unix())
 
 		if func() bool {
+			var w *watcher
 			defer func() {
 				b.downtime.Store(time.Now().Unix())
 				conn.Close()
+				if w != nil {
+					w.Stop()
+				}
 			}()
+			interrupted := make(chan struct{})
+			stopInterrupt := context.AfterFunc(b.ctx, func() {
+				_ = conn.SetWriteDeadline(time.Now())
+				close(interrupted)
+			})
+			defer stopInterrupt()
 			ops := []WatchOption{WatchPeer()}
 			if b.c.RouteMonitoringPolicy == oc.BMP_ROUTE_MONITORING_POLICY_TYPE_BOTH {
 				b.s.logger.Warn("both option for route-monitoring-policy is obsoleted", slog.String("Topic", "bmp"))
@@ -213,7 +253,8 @@ func (b *bmpClient) loop() {
 			if b.c.RouteMirroringEnabled {
 				ops = append(ops, watchRecvMessage())
 			}
-			w, err := b.s.watch(ops...)
+			var err error
+			w, err = b.s.watch(ops...)
 			if err != nil {
 				// the BGP server has stopped, so there is nothing left to watch.
 				b.s.logger.Warn("failed to start bmp watcher",
@@ -222,8 +263,6 @@ func (b *bmpClient) loop() {
 					slog.String("Error", err.Error()))
 				return true
 			}
-			defer w.Stop()
-
 			globalAS, globalID, globalFamilies := b.globalInfo()
 
 			var tickerCh <-chan time.Time
@@ -236,9 +275,8 @@ func (b *bmpClient) loop() {
 			}
 
 			write := func(msg *bmp.BMPMessage) error {
-				buf, _ := msg.Serialize()
-				_, err := conn.Write(buf)
-				if err != nil {
+				err := b.writeMessage(b.ctx, conn, time.Now().Add(bmpWriteTimeout), msg)
+				if err != nil && b.ctx.Err() == nil {
 					b.s.logger.Warn("failed to write to bmp server",
 						slog.String("Topic", "bmp"),
 						slog.String("Key", b.host.String()),
@@ -259,6 +297,29 @@ func (b *bmpClient) loop() {
 			// RFC9069 (minimal): announce a single Loc-RIB instance only when
 			// route-monitoring-policy includes local-rib.
 			sentLocRIBPeerUp := false
+			finish := func(err error) bool {
+				// A failed socket write can leave a partial frame on the wire.
+				// Only cancellation before the write keeps the session usable.
+				if err != context.Canceled {
+					return false
+				}
+				if !stopInterrupt() {
+					<-interrupted
+				}
+				deadline := time.Now().Add(bmpTerminationTimeout)
+				if sentLocRIBPeerUp {
+					peerDown := bmpLocRIBPeerDown(globalAS, globalID, "global", 0, time.Now().Unix())
+					if err := b.writeMessage(context.Background(), conn, deadline, peerDown); err != nil {
+						return true
+					}
+				}
+				term := bmp.NewBMPTermination([]bmp.BMPTermTLVInterface{
+					bmp.NewBMPTermTLV16(bmp.BMP_TERM_TLV_TYPE_REASON, bmp.BMP_TERM_REASON_PERMANENTLY_ADMIN),
+				})
+				_ = b.writeMessage(context.Background(), conn, deadline, term)
+				return true
+			}
+
 			if b.c.RouteMonitoringPolicy == oc.BMP_ROUTE_MONITORING_POLICY_TYPE_LOCAL_RIB || b.c.RouteMonitoringPolicy == oc.BMP_ROUTE_MONITORING_POLICY_TYPE_ALL {
 				// For now, use PD=0 and VRF/Table Name="global".
 				if err := write(bmpLocRIBPeerUp(
@@ -269,7 +330,7 @@ func (b *bmpClient) loop() {
 					time.Now().Unix(),
 					globalFamilies,
 				)); err != nil {
-					return false
+					return finish(err)
 				}
 				sentLocRIBPeerUp = true
 			}
@@ -281,7 +342,7 @@ func (b *bmpClient) loop() {
 					case *watchEventUpdate:
 						for _, m := range bmpRouteMonitoring(msg, b.s.logger) {
 							if err := write(m); err != nil {
-								return false
+								return finish(err)
 							}
 						}
 					case *watchEventBestPath:
@@ -292,18 +353,18 @@ func (b *bmpClient) loop() {
 						}
 						for _, m := range bmpLocRIBRouteMonitoring(msg, info, b.s.logger) {
 							if err := write(m); err != nil {
-								return false
+								return finish(err)
 							}
 						}
 					case *watchEventPeer:
 						if msg.Type != apiutil.PEER_EVENT_END_OF_INIT {
 							if msg.State == bgp.BGP_FSM_ESTABLISHED {
 								if err := write(bmpPeerUp(msg, bmp.BMP_PEER_TYPE_GLOBAL, false, 0)); err != nil {
-									return false
+									return finish(err)
 								}
 							} else if msg.Type != apiutil.PEER_EVENT_INIT && msg.OldState == bgp.BGP_FSM_ESTABLISHED {
 								if err := write(bmpPeerDown(msg, bmp.BMP_PEER_TYPE_GLOBAL, false, 0)); err != nil {
-									return false
+									return finish(err)
 								}
 							}
 						}
@@ -314,7 +375,7 @@ func (b *bmpClient) loop() {
 							ID:      msg.PeerID,
 						}
 						if err := write(bmpPeerRouteMirroring(bmp.BMP_PEER_TYPE_GLOBAL, 0, info, msg.Timestamp.Unix(), msg.Payload)); err != nil {
-							return false
+							return finish(err)
 						}
 					}
 				case <-tickerCh:
@@ -325,21 +386,14 @@ func (b *bmpClient) loop() {
 								err = write(bmpPeerStats(bmp.BMP_PEER_TYPE_GLOBAL, 0, time.Now().Unix(), peer))
 							}
 						})
-					if listErr != nil || err != nil {
-						return false
+					if err != nil {
+						return finish(err)
 					}
-				case <-b.dead:
-					// RFC9069 (minimal): close the announced Loc-RIB instance.
-					if sentLocRIBPeerUp {
-						_ = write(bmpLocRIBPeerDown(globalAS, globalID, "global", 0, time.Now().Unix()))
+					if listErr != nil {
+						return finish(b.ctx.Err())
 					}
-					term := bmp.NewBMPTermination([]bmp.BMPTermTLVInterface{
-						bmp.NewBMPTermTLV16(bmp.BMP_TERM_TLV_TYPE_REASON, bmp.BMP_TERM_REASON_PERMANENTLY_ADMIN),
-					})
-					if err := write(term); err != nil {
-						return false
-					}
-					return true
+				case <-b.ctx.Done():
+					return finish(b.ctx.Err())
 				}
 			}
 		}() {
@@ -436,7 +490,8 @@ func bmpLocRIBPeerDown(localAS uint32, routerID netip.Addr, tableName string, pe
 
 type bmpClient struct {
 	s        *BgpServer
-	dead     chan struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
 	host     netip.AddrPort
 	c        *oc.BmpServerConfig
 	uptime   atomic.Int64
@@ -536,11 +591,13 @@ func (b *bmpClientManager) addServer(c *oc.BmpServerConfig) error {
 	if _, y := b.clientMap[host]; y {
 		return fmt.Errorf("bmp client %s is already configured", host)
 	}
+	ctx, cancel := context.WithCancel(b.s.runningCtx)
 	b.clientMap[host] = &bmpClient{
-		s:    b.s,
-		dead: make(chan struct{}),
-		host: host,
-		c:    c,
+		s:      b.s,
+		ctx:    ctx,
+		cancel: cancel,
+		host:   host,
+		c:      c,
 	}
 	go b.clientMap[host].loop()
 	return nil
