@@ -1,19 +1,89 @@
 package server
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
 	"log/slog"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
 
+	"github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/internal/pkg/table"
 	"github.com/osrg/gobgp/v4/pkg/config/oc"
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	packetbmp "github.com/osrg/gobgp/v4/pkg/packet/bmp"
 	"github.com/stretchr/testify/require"
 )
+
+func readBMPMessage(t *testing.T, conn net.Conn) *packetbmp.BMPMessage {
+	t.Helper()
+	var header packetbmp.BMPHeader
+	data := make([]byte, packetbmp.BMP_HEADER_SIZE)
+	_, err := io.ReadFull(conn, data)
+	require.NoError(t, err)
+	require.NoError(t, header.DecodeFromBytes(data))
+	data = append(data, make([]byte, header.Length-packetbmp.BMP_HEADER_SIZE)...)
+	_, err = io.ReadFull(conn, data[packetbmp.BMP_HEADER_SIZE:])
+	require.NoError(t, err)
+	msg, err := packetbmp.ParseBMPMessage(data)
+	require.NoError(t, err)
+	return msg
+}
+
+func TestBMPLiveEndOfRib(t *testing.T) {
+	ctx := context.Background()
+	collector, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { collector.Close() })
+	port := uint32(collector.Addr().(*net.TCPAddr).Port)
+	require.NoError(t, collector.SetDeadline(time.Now().Add(5*time.Second)))
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	bgpPort := listener.Addr().(*net.TCPAddr).Port
+	require.NoError(t, listener.Close())
+	receiver := runNewServer(t, 64512, "192.0.2.1", int32(bgpPort))
+	t.Cleanup(receiver.Stop)
+	sender := runNewServer(t, 64513, "192.0.2.2", -1)
+	t.Cleanup(sender.Stop)
+	require.NoError(t, receiver.AddBmp(ctx, &api.AddBmpRequest{
+		Address: "127.0.0.1", Port: port, Policy: api.AddBmpRequest_MONITORING_POLICY_PRE,
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, receiver.DeleteBmp(ctx, &api.DeleteBmpRequest{Address: "127.0.0.1", Port: port}))
+	})
+	conn, err := collector.AcceptTCP()
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	require.EqualValues(t, packetbmp.BMP_MSG_INITIATION, readBMPMessage(t, conn).Header.Type)
+
+	// Start the BGP session after the BMP watcher is already connected. Since
+	// the speaker has an empty RIB, its only UPDATEs are the live EOR markers.
+	families := []oc.AfiSafiType{oc.AFI_SAFI_TYPE_IPV4_UNICAST, oc.AFI_SAFI_TYPE_L2VPN_EVPN}
+	require.NoError(t, peerServers(t, ctx, []*BgpServer{receiver, sender}, families,
+		func(_ *BgpServer, _ *oc.Global, n *oc.Neighbor) { n.GracefulRestart.Config.Enabled = true }))
+	up := readBMPMessage(t, conn)
+	require.EqualValues(t, packetbmp.BMP_MSG_PEER_UP_NOTIFICATION, up.Header.Type)
+	var eors []bgp.Family
+	for range families {
+		msg := readBMPMessage(t, conn)
+		require.EqualValues(t, packetbmp.BMP_MSG_ROUTE_MONITORING, msg.Header.Type)
+		require.Equal(t, up.PeerHeader.PeerBGPID, msg.PeerHeader.PeerBGPID)
+		require.Equal(t, up.PeerHeader.PeerAddress, msg.PeerHeader.PeerAddress)
+		require.Equal(t, up.PeerHeader.PeerAS, msg.PeerHeader.PeerAS)
+		require.Equal(t, up.PeerHeader.Flags&packetbmp.BMP_PEER_FLAG_IPV6, msg.PeerHeader.Flags&packetbmp.BMP_PEER_FLAG_IPV6)
+		require.Zero(t, msg.PeerHeader.Flags&packetbmp.BMP_PEER_FLAG_POST_POLICY)
+		update := msg.Body.(*packetbmp.BMPRouteMonitoring).BGPUpdate.Body.(*bgp.BGPUpdate)
+		ok, family := update.IsEndOfRib()
+		require.True(t, ok)
+		eors = append(eors, family)
+	}
+	require.ElementsMatch(t, []bgp.Family{bgp.RF_IPv4_UC, bgp.RF_EVPN}, eors)
+}
 
 func makeIPv4Path(t *testing.T, prefix, nexthop, src string, srcAS uint32, remoteID uint32) *table.Path {
 	t.Helper()
@@ -540,4 +610,82 @@ func TestBMPRouteMonitoringReportsBothAddPathPaths(t *testing.T) {
 		ids = append(ids, update.NLRI[0].ID)
 	}
 	require.Equal(t, []uint32{1, 2}, ids)
+}
+
+func TestBMPLiveEndOfRibRejectsInvalidMarkers(t *testing.T) {
+	for _, mode := range []string{"unnegotiated-ipv4", "discarded-attribute", "stripped-as4-aggregator"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			defer listener.Close()
+			require.NoError(t, listener.SetDeadline(time.Now().Add(4*time.Second)))
+			port := uint32(listener.Addr().(*net.TCPAddr).Port)
+			local, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			bgpPort := int32(local.Addr().(*net.TCPAddr).Port)
+			require.NoError(t, local.Close())
+			receiver := runNewServer(t, 64512, "192.0.2.1", bgpPort)
+			t.Cleanup(receiver.Stop)
+			sender := runNewServer(t, 64513, "192.0.2.2", -1)
+			t.Cleanup(sender.Stop)
+			require.NoError(t, receiver.AddBmp(ctx, &api.AddBmpRequest{Address: "127.0.0.1", Port: port, Policy: api.AddBmpRequest_MONITORING_POLICY_PRE}))
+			t.Cleanup(func() {
+				_ = receiver.DeleteBmp(context.Background(), &api.DeleteBmpRequest{Address: "127.0.0.1", Port: port})
+			})
+			conn, err := listener.AcceptTCP()
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(4*time.Second)))
+			require.EqualValues(t, packetbmp.BMP_MSG_INITIATION, readBMPMessage(t, conn).Header.Type)
+			families := []oc.AfiSafiType{oc.AFI_SAFI_TYPE_L2VPN_EVPN}
+			if mode != "unnegotiated-ipv4" {
+				families = append(families, oc.AFI_SAFI_TYPE_IPV4_UNICAST)
+			}
+			require.NoError(t, peerServers(t, ctx, []*BgpServer{receiver, sender}, families, func(_ *BgpServer, _ *oc.Global, n *oc.Neighbor) {
+				n.GracefulRestart.Config.Enabled = true
+			}))
+			require.EqualValues(t, packetbmp.BMP_MSG_PEER_UP_NOTIFICATION, readBMPMessage(t, conn).Header.Type)
+			readEor := func() bgp.Family {
+				msg := readBMPMessage(t, conn)
+				require.EqualValues(t, packetbmp.BMP_MSG_ROUTE_MONITORING, msg.Header.Type)
+				require.Zero(t, msg.PeerHeader.Flags&packetbmp.BMP_PEER_FLAG_POST_POLICY)
+				ok, family := msg.Body.(*packetbmp.BMPRouteMonitoring).BGPUpdate.Body.(*bgp.BGPUpdate).IsEndOfRib()
+				require.True(t, ok)
+				return family
+			}
+			for range families {
+				_ = readEor()
+			}
+
+			var sendConn net.Conn
+			require.NoError(t, sender.mgmtOperation(func() error {
+				p := sender.neighborMap[netip.MustParseAddr("127.0.0.1")]
+				p.fsm.lock.Lock()
+				defer p.fsm.lock.Unlock()
+				sendConn = p.fsm.conn
+				return nil
+			}, true))
+			require.NotNil(t, sendConn)
+			var invalid *bgp.BGPMessage
+			if mode == "unnegotiated-ipv4" {
+				invalid = bgp.NewEndOfRib(bgp.RF_IPv4_UC)
+			} else {
+				asn := uint32(0)
+				if mode == "stripped-as4-aggregator" {
+					asn = 64513
+				}
+				attr, err := bgp.NewPathAttributeAs4Aggregator(asn, netip.MustParseAddr("192.0.2.2"))
+				require.NoError(t, err)
+				invalid = bgp.NewBGPUpdateMessage(nil, []bgp.PathAttributeInterface{attr}, nil)
+			}
+			for _, msg := range []*bgp.BGPMessage{invalid, bgp.NewEndOfRib(bgp.RF_EVPN)} {
+				wire, err := msg.Serialize()
+				require.NoError(t, err)
+				_, err = sendConn.Write(wire)
+				require.NoError(t, err)
+			}
+			require.Equal(t, bgp.RF_EVPN, readEor())
+		})
+	}
 }
