@@ -608,6 +608,7 @@ message AddBmpRequest {
   int32 statistics_timeout = 4;
   string sys_name = 5;
   string sys_descr = 6;
+  bool route_mirroring_enabled = 7;
 }
 
 message AddBmpResponse {}

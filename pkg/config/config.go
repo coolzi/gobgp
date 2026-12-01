@@ -336,12 +336,13 @@ func InitialConfig(ctx context.Context, bgpServer *server.BgpServer, newConfig *
 
 	for _, c := range newConfig.BmpServers {
 		err := bgpServer.AddBmp(ctx, &api.AddBmpRequest{
-			Address:           c.Config.Address.String(),
-			Port:              c.Config.Port,
-			SysName:           c.Config.SysName,
-			SysDescr:          c.Config.SysDescr,
-			Policy:            f(c.Config.RouteMonitoringPolicy),
-			StatisticsTimeout: int32(c.Config.StatisticsTimeout),
+			Address:               c.Config.Address.String(),
+			Port:                  c.Config.Port,
+			SysName:               c.Config.SysName,
+			SysDescr:              c.Config.SysDescr,
+			Policy:                f(c.Config.RouteMonitoringPolicy),
+			StatisticsTimeout:     int32(c.Config.StatisticsTimeout),
+			RouteMirroringEnabled: c.Config.RouteMirroringEnabled,
 		})
 		if err != nil {
 			bgpServer.Log().Error("failed to set bmp config",

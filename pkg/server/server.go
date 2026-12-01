@@ -2723,6 +2723,7 @@ func (s *BgpServer) AddBmp(ctx context.Context, r *api.AddBmpRequest) error {
 			SysDescr:              sysDescr,
 			RouteMonitoringPolicy: bmpMonitoringPolicyFromAPI(r.Policy),
 			StatisticsTimeout:     uint16(r.StatisticsTimeout),
+			RouteMirroringEnabled: r.RouteMirroringEnabled,
 		})
 	}, true)
 }
