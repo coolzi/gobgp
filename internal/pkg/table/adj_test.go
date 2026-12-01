@@ -258,7 +258,7 @@ func TestStale(t *testing.T) {
 	p3 := NewPath(bgp.RF_IPv4_UC, pi, bgp.PathNLRI{NLRI: nlri3}, false, attrs, time.Now(), false)
 	adj.Update([]*Path{p1, p3})
 
-	droppedPathList := adj.DropStale(families)
+	droppedPathList, _ := adj.DropStale(families)
 	// The rejected path is removed from the Adj-RIB-In, but no withdrawal is
 	// returned for it. The count below shows that it is gone.
 	assert.Equal(t, 1, len(droppedPathList))
