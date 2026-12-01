@@ -1,14 +1,23 @@
 package config
 
 import (
+	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/pkg/config/oc"
+	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
+	"github.com/osrg/gobgp/v4/pkg/packet/bmp"
 	"github.com/osrg/gobgp/v4/pkg/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -90,6 +99,82 @@ func validConfig() *oc.BgpConfigSet {
 	return &oc.BgpConfigSet{
 		Global: testGlobalConfig(),
 	}
+}
+
+func TestInitialConfigEnablesBMPRouteMirroring(t *testing.T) {
+	ctx := context.Background()
+	collector, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { collector.Close() })
+	require.NoError(t, collector.SetDeadline(time.Now().Add(5*time.Second)))
+	collectorPort := collector.Addr().(*net.TCPAddr).Port
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	bgpPort := listener.Addr().(*net.TCPAddr).Port
+	require.NoError(t, listener.Close())
+
+	path := filepath.Join(t.TempDir(), "gobgpd.toml")
+	config := fmt.Sprintf(`[global.config]
+as = 64512
+router-id = "192.0.2.1"
+port = %d
+local-address-list = ["127.0.0.1"]
+[[bmp-servers]]
+[bmp-servers.config]
+address = "127.0.0.1"
+port = %d
+route-mirroring-enabled = true
+`, bgpPort, collectorPort)
+	require.NoError(t, os.WriteFile(path, []byte(config), 0600))
+	cfg, err := ReadConfigFile(path, "toml")
+	require.NoError(t, err)
+	receiver, _ := newTestBgpServer(t)
+	_, err = InitialConfig(ctx, receiver, cfg, false)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, receiver.DeleteBmp(ctx, &api.DeleteBmpRequest{Address: "127.0.0.1", Port: uint32(collectorPort)}))
+	})
+	conn, err := collector.AcceptTCP()
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	scanner := bufio.NewScanner(conn)
+	scanner.Split(bmp.SplitBMP)
+	require.True(t, scanner.Scan(), "BMP Initiation: %v", scanner.Err())
+	init, err := bmp.ParseBMPMessage(scanner.Bytes())
+	require.NoError(t, err)
+	require.EqualValues(t, bmp.BMP_MSG_INITIATION, init.Header.Type)
+
+	sender, _ := newTestBgpServer(t)
+	require.NoError(t, sender.StartBgp(ctx, &api.StartBgpRequest{Global: &api.Global{
+		Asn: 64513, RouterId: "192.0.2.2", ListenPort: -1,
+	}}))
+	require.NoError(t, receiver.AddPeer(ctx, &api.AddPeerRequest{Peer: &api.Peer{
+		Conf:            &api.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 64513},
+		Transport:       &api.Transport{PassiveMode: true},
+		GracefulRestart: &api.GracefulRestart{Enabled: true},
+	}}))
+	require.NoError(t, sender.AddPeer(ctx, &api.AddPeerRequest{Peer: &api.Peer{
+		Conf:            &api.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 64512},
+		Transport:       &api.Transport{RemotePort: uint32(bgpPort)},
+		GracefulRestart: &api.GracefulRestart{Enabled: true},
+	}}))
+
+	want, err := bgp.NewEndOfRib(bgp.RF_IPv4_UC).Serialize()
+	require.NoError(t, err)
+	for scanner.Scan() {
+		msg, err := bmp.ParseBMPMessage(scanner.Bytes())
+		require.NoError(t, err)
+		if mirroring, ok := msg.Body.(*bmp.BMPRouteMirroring); ok {
+			require.Len(t, mirroring.Info, 1)
+			tlv, ok := mirroring.Info[0].(*bmp.BMPRouteMirrTLVBGPMsg)
+			require.True(t, ok)
+			require.Len(t, want, int(tlv.Length))
+			require.Equal(t, want, scanner.Bytes()[len(scanner.Bytes())-int(tlv.Length):])
+			return
+		}
+	}
+	t.Fatalf("no Route Mirroring for a received BGP UPDATE: %v", scanner.Err())
 }
 
 func configWithValidPeerGroup() *oc.BgpConfigSet {

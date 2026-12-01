@@ -6386,15 +6386,16 @@ func (*DisableMrtResponse) Descriptor() ([]byte, []int) {
 }
 
 type AddBmpRequest struct {
-	state             protoimpl.MessageState         `protogen:"open.v1"`
-	Address           string                         `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
-	Port              uint32                         `protobuf:"varint,2,opt,name=port,proto3" json:"port,omitempty"`
-	Policy            AddBmpRequest_MonitoringPolicy `protobuf:"varint,3,opt,name=policy,proto3,enum=api.AddBmpRequest_MonitoringPolicy" json:"policy,omitempty"`
-	StatisticsTimeout int32                          `protobuf:"varint,4,opt,name=statistics_timeout,json=statisticsTimeout,proto3" json:"statistics_timeout,omitempty"`
-	SysName           string                         `protobuf:"bytes,5,opt,name=sys_name,json=sysName,proto3" json:"sys_name,omitempty"`
-	SysDescr          string                         `protobuf:"bytes,6,opt,name=sys_descr,json=sysDescr,proto3" json:"sys_descr,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	state                 protoimpl.MessageState         `protogen:"open.v1"`
+	Address               string                         `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
+	Port                  uint32                         `protobuf:"varint,2,opt,name=port,proto3" json:"port,omitempty"`
+	Policy                AddBmpRequest_MonitoringPolicy `protobuf:"varint,3,opt,name=policy,proto3,enum=api.AddBmpRequest_MonitoringPolicy" json:"policy,omitempty"`
+	StatisticsTimeout     int32                          `protobuf:"varint,4,opt,name=statistics_timeout,json=statisticsTimeout,proto3" json:"statistics_timeout,omitempty"`
+	SysName               string                         `protobuf:"bytes,5,opt,name=sys_name,json=sysName,proto3" json:"sys_name,omitempty"`
+	SysDescr              string                         `protobuf:"bytes,6,opt,name=sys_descr,json=sysDescr,proto3" json:"sys_descr,omitempty"`
+	RouteMirroringEnabled bool                           `protobuf:"varint,7,opt,name=route_mirroring_enabled,json=routeMirroringEnabled,proto3" json:"route_mirroring_enabled,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *AddBmpRequest) Reset() {
@@ -6467,6 +6468,13 @@ func (x *AddBmpRequest) GetSysDescr() string {
 		return x.SysDescr
 	}
 	return ""
+}
+
+func (x *AddBmpRequest) GetRouteMirroringEnabled() bool {
+	if x != nil {
+		return x.RouteMirroringEnabled
+	}
+	return false
 }
 
 type AddBmpResponse struct {
@@ -14274,14 +14282,15 @@ const file_api_gobgp_proto_rawDesc = "" +
 	"\x11EnableMrtResponse\"/\n" +
 	"\x11DisableMrtRequest\x12\x1a\n" +
 	"\bfilename\x18\x01 \x01(\tR\bfilename\"\x14\n" +
-	"\x12DisableMrtResponse\"\xa4\x03\n" +
+	"\x12DisableMrtResponse\"\xdc\x03\n" +
 	"\rAddBmpRequest\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x12\x12\n" +
 	"\x04port\x18\x02 \x01(\rR\x04port\x12;\n" +
 	"\x06policy\x18\x03 \x01(\x0e2#.api.AddBmpRequest.MonitoringPolicyR\x06policy\x12-\n" +
 	"\x12statistics_timeout\x18\x04 \x01(\x05R\x11statisticsTimeout\x12\x19\n" +
 	"\bsys_name\x18\x05 \x01(\tR\asysName\x12\x1b\n" +
-	"\tsys_descr\x18\x06 \x01(\tR\bsysDescr\"\xc0\x01\n" +
+	"\tsys_descr\x18\x06 \x01(\tR\bsysDescr\x126\n" +
+	"\x17route_mirroring_enabled\x18\a \x01(\bR\x15routeMirroringEnabled\"\xc0\x01\n" +
 	"\x10MonitoringPolicy\x12!\n" +
 	"\x1dMONITORING_POLICY_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15MONITORING_POLICY_PRE\x10\x01\x12\x1a\n" +
