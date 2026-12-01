@@ -2028,10 +2028,11 @@ func (s *BgpServer) stopNeighbor(peer *peer, oldState bgp.FSMState, e *fsmMsg) {
 // returned, in their order.
 func (s *BgpServer) runGRActions(peer *peer, a gr.Actions) {
 	if len(a.DropStale) > 0 {
-		pathList := peer.adjRibIn.DropStale(a.DropStale)
+		pathList, removed := peer.adjRibIn.DropStale(a.DropStale)
 		debuglog.Log(peer.fsm.logger, "withdraw stale routes",
 			slog.Any("Families", a.DropStale),
 			slog.Int("Numbers", len(pathList)))
+		s.notifyAdjInWithdrawWatcher(peer, removed)
 		s.propagateUpdate(peer, pathList)
 	}
 	if len(a.MarkStale) > 0 {
@@ -2582,12 +2583,6 @@ func (s *BgpServer) handleFSMMessage(peer *peer, e *fsmMsg) {
 					if f == bgp.RF_RTC_UC {
 						rtc = true
 					}
-					peerInfo := *peer.peerInfo.Load()
-					ev := &watchEventEor{
-						Family:   f,
-						PeerInfo: &peerInfo,
-					}
-					s.notifyWatcher(watchEventTypeEor, ev)
 					peer.fsm.lock.Lock()
 					conf := peer.fsm.pConf.ReadCopy()
 					for i, a := range peerAfiSafis {
@@ -2614,6 +2609,30 @@ func (s *BgpServer) handleFSMMessage(peer *peer, e *fsmMsg) {
 					}
 					// we don't delay non-route-target NLRIs when peer is restarting
 					peer.setRtcEORWait(false)
+				}
+				// Publish EOR after the withdrawals that complete the family's
+				// graceful-restart reconciliation.
+				if s.isWatched(watchEventTypeEor) {
+					update := m.Body.(*bgp.BGPUpdate)
+					attrsLen := 0
+					for _, attr := range update.PathAttributes {
+						attrsLen += attr.Len()
+					}
+					// The decoded attributes can shrink during validation or AS4
+					// cleanup. Such an UPDATE was not an EOR on the wire.
+					wireEor := e.handling == bgp.ERROR_HANDLING_NONE && update.WithdrawnRoutesLen == 0 &&
+						attrsLen == int(update.TotalPathAttributeLen)
+					peerInfo := *peer.peerInfo.Load()
+					for _, f := range eor {
+						ev := &watchEventEor{
+							Family:         f,
+							PeerInfo:       &peerInfo,
+							Timestamp:      e.timestamp,
+							BMPPeerAddress: conf.State.NeighborAddress,
+							BMPValid:       wireEor && peer.IsFamilyEnabled(f),
+						}
+						s.notifyWatcher(watchEventTypeEor, ev)
+					}
 				}
 
 				// received EOR of route-target address family
@@ -5900,9 +5919,11 @@ type watchEventMessage struct {
 }
 
 type watchEventEor struct {
-	Family    bgp.Family
-	PeerInfo  *table.PeerInfo
-	Timestamp time.Time
+	Family         bgp.Family
+	PeerInfo       *table.PeerInfo
+	Timestamp      time.Time
+	BMPPeerAddress netip.Addr
+	BMPValid       bool
 }
 
 type watchOptions struct {

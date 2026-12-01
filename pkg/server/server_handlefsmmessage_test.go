@@ -2684,6 +2684,49 @@ func TestHandleFSMMessage_EORDropsStalePerFamily(t *testing.T) {
 	assert.False(t, p.grRestarting())
 }
 
+func TestBMPGracefulRestartWithdrawsBeforeEOR(t *testing.T) {
+	s, p := grTestPeer(t, grOpen(t, grBoth(120)))
+	nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("198.51.100.0/24"))
+	require.NoError(t, err)
+	require.NoError(t, s.mgmtOperation(func() error {
+		rejected := table.NewPath(bgp.RF_IPv4_UC, p.peerInfo.Load(), bgp.PathNLRI{NLRI: nlri}, false,
+			[]bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0)}, time.Now(), false)
+		rejected.SetRejected(true)
+		p.adjRibIn.Update([]*table.Path{rejected})
+		return nil
+	}, false))
+	grDown(t, s, p)
+	grEstablish(t, s, p, grOpen(t, grBoth(120)))
+	require.Equal(t, 2, grStale(s, p, bgp.RF_IPv4_UC))
+	w, err := s.watch(WatchAdjInWithdraw(), WatchEor(false))
+	require.NoError(t, err)
+	t.Cleanup(w.Stop)
+
+	grEOR(s, p, bgp.RF_IPv4_UC)
+	select {
+	case ev := <-w.Event():
+		withdraw, ok := ev.(*watchEventUpdate)
+		require.True(t, ok, "pre-policy withdrawals must precede EOR")
+		require.Len(t, withdraw.PathList, 2)
+		var prefixes []string
+		for _, path := range withdraw.PathList {
+			require.True(t, path.IsWithdraw)
+			prefixes = append(prefixes, path.GetNlri().String())
+		}
+		require.ElementsMatch(t, []string{"10.10.10.0/24", "198.51.100.0/24"}, prefixes)
+	case <-time.After(2 * time.Second):
+		t.Fatal("no stale-route withdrawals")
+	}
+	select {
+	case ev := <-w.Event():
+		end, ok := ev.(*watchEventEor)
+		require.True(t, ok)
+		require.Equal(t, bgp.RF_IPv4_UC, end.Family)
+	case <-time.After(2 * time.Second):
+		t.Fatal("no End-of-RIB after stale-route withdrawals")
+	}
+}
+
 // When the session is established again after a graceful restart, the
 // stale routes of a family that the peer did not preserve are removed at
 // once (RFC 4724 Section 4.2). The restart is over when no stale routes are

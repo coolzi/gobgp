@@ -198,7 +198,7 @@ func (b *bmpClient) loop() {
 				b.s.logger.Warn("both option for route-monitoring-policy is obsoleted", slog.String("Topic", "bmp"))
 			}
 			if b.c.RouteMonitoringPolicy == oc.BMP_ROUTE_MONITORING_POLICY_TYPE_PRE_POLICY || b.c.RouteMonitoringPolicy == oc.BMP_ROUTE_MONITORING_POLICY_TYPE_ALL {
-				ops = append(ops, WatchUpdate(true, "", ""))
+				ops = append(ops, WatchUpdate(true, "", ""), WatchEor(false))
 				// Adj-RIB-In withdrawals generated on peer down / graceful-restart
 				// expiry are not received on the wire, so they arrive on a separate
 				// watch type.
@@ -283,6 +283,23 @@ func (b *bmpClient) loop() {
 							if err := write(m); err != nil {
 								return false
 							}
+						}
+					case *watchEventEor:
+						// The live update stream carries paths. It omits standalone
+						// EORs, which have no NLRI and arrive as separate events.
+						if !msg.BMPValid {
+							continue
+						}
+						payload, err := bgp.NewEndOfRib(msg.Family).Serialize()
+						if err != nil {
+							b.s.logger.Warn("failed to serialize bmp end-of-rib",
+								slog.String("Topic", "bmp"), slog.Any("Error", err))
+							continue
+						}
+						info := *msg.PeerInfo
+						info.Address = msg.BMPPeerAddress
+						if err := write(bmpPeerRoute(bmp.BMP_PEER_TYPE_GLOBAL, false, 0, true, &info, msg.Timestamp.Unix(), payload)); err != nil {
+							return false
 						}
 					case *watchEventBestPath:
 						info := &table.PeerInfo{

@@ -267,15 +267,15 @@ func (adj *AdjRib) Drop(rfList []bgp.Family) []*Path {
 	return l
 }
 
-// DropStale removes the stale paths from the Adj-RIB-In and returns the
-// withdrawals that the caller must propagate.
+// DropStale removes the stale paths from the Adj-RIB-In. It returns the
+// withdrawals to propagate and all removals for pre-policy observers.
 //
 // The two are not the same list. A rejected path was never installed in the
 // RIB, so no withdrawal is owed for it, but its Adj-RIB-In entry still has to
 // go. The removal is done by feeding the withdrawals back to Update, so the
-// list passed there covers every stale path, and the returned list leaves the
+// list passed there covers every stale path, and the propagation list leaves
 // rejected paths out.
-func (adj *AdjRib) DropStale(rfList []bgp.Family) []*Path {
+func (adj *AdjRib) DropStale(rfList []bgp.Family) (propagate, removed []*Path) {
 	size := adj.Count(rfList)
 	updates := make([]*Path, 0, size)
 	pathList := make([]*Path, 0, size)
@@ -293,7 +293,7 @@ func (adj *AdjRib) DropStale(rfList []bgp.Family) []*Path {
 		return false
 	})
 	adj.Update(updates)
-	return pathList
+	return pathList, updates
 }
 
 // StaleAll marks the paths in the Adj-RIB-In stale and returns the ones that
