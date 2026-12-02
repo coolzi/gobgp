@@ -30,7 +30,7 @@ The supported route monitoring policy types are:
 
 - pre-policy (Default)
 - post-policy
-- both (Obsoleted)
+- both (pre-policy and post-policy)
 - local-rib
 - all
 
